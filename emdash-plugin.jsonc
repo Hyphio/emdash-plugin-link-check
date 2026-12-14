@@ -2,7 +2,7 @@
   "$schema": "./node_modules/@emdash-cms/plugin-cli/schemas/emdash-plugin.schema.json",
   "slug": "link-check",
   // Replace with the DID of the Atmosphere (AT Protocol) account that will publish this plugin: `emdash-plugin login <handle>`.
-  "publisher": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+  "publisher": "did:plc:j6h52gkp7hx33kpfwmodgxtv",
   "repo": "https://github.com/Hyphio/emdash-plugin-link-check",
   "license": "MIT",
   "author": { "name": "Hyphio", "url": "https://hyphio.com" },
