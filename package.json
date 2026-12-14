@@ -13,11 +13,9 @@
   "devDependencies": {
     "@emdash-cms/blocks": "^1.7.1",
     "@emdash-cms/plugin-cli": "^0.13.9",
-    "@emdash-cms/plugin-test": "^0.2.15",
     "emdash": "^1.7.1",
     "typescript": "^5.9.3",
-    "vitest": "^5.1.2",
-    "zod": "^4.6.7"
+    "@types/node": "^22.0.0"
   },
   "main": "./dist/index.mjs",
   "files": [
