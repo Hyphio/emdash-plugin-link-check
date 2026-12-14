@@ -1,0 +1,43 @@
+{
+  "name": "emdash-plugin-link-check",
+  "version": "0.1.0",
+  "description": "Broken link checker for EmDash: finds links and images that lead nowhere and lists them in the admin.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "validate": "emdash-plugin validate",
+    "build": "emdash-plugin build",
+    "test": "node --test --experimental-strip-types tests/*.test.ts src/*.test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@emdash-cms/blocks": "^1.7.1",
+    "@emdash-cms/plugin-cli": "^0.13.9",
+    "@emdash-cms/plugin-test": "^0.2.15",
+    "emdash": "^1.7.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  },
+  "main": "./dist/index.mjs",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "homepage": "https://hyphio.com/docs/link-check/",
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "broken-links",
+    "seo"
+  ],
+  "author": "Hyphio <https://hyphio.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hyphio/emdash-plugin-link-check.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Hyphio/emdash-plugin-link-check/issues"
+  }
+}

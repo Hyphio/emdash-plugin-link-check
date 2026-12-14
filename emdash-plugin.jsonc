@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/@emdash-cms/plugin-cli/schemas/emdash-plugin.schema.json",
+  "slug": "link-check",
+  // Replace with the DID of the Atmosphere (AT Protocol) account that will publish this plugin: `emdash-plugin login <handle>`.
+  "publisher": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+  "repo": "https://github.com/Hyphio/emdash-plugin-link-check",
+  "license": "MIT",
+  "author": { "name": "Hyphio", "url": "https://hyphio.com" },
+  "security": { "email": "abuse@hyphio.com" },
+  "description": "Finds broken links and missing images in your published content and lists them in the admin.",
+  // Reads published content (`content:read`, `schema:read`) and asks each link once from the site (`network:request:unrestricted`:
+  // the addresses are the ones your own content links to, so no fixed host list can exist).
+  "capabilities": ["content:read", "schema:read", "network:request:unrestricted"],
+  "allowedHosts": [],
+  "storage": {
+    "links": { "indexes": ["scan", "state"] }
+  },
+  "admin": {
+    "pages": [{ "path": "/links", "label": "Broken links", "icon": "link" }]
+  }
+}

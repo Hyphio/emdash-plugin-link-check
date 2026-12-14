@@ -1,0 +1,64 @@
+// Run: node --test --experimental-strip-types plugins/emdash-link-check/src/core.test.ts
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { checkLink, classify, extractLinks, isCheckable, parseSitemap, settle } from "./core.ts";
+
+test("extractLinks: absolute, once each, no fragments, no other schemes", () => {
+  const html = `<a href="/a#x">A</a><a href='/a'>again</a><a href="mailto:x@y.z">m</a><a href="javascript:void(0)">j</a>
+    <a href="https://example.com/p?q=1&amp;r=2">E</a><img src="/i.png"><a data-x=it's href="/ok">ok</a>`;
+  const found = extractLinks(html, "https://site.test/blog/post/");
+  assert.deepEqual(
+    found.map((l) => l.url),
+    ["https://site.test/a", "https://example.com/p?q=1&r=2", "https://site.test/i.png", "https://site.test/ok"],
+  );
+  assert.equal(found[2]!.kind, "image");
+});
+
+test("extractLinks: a quoted '>' does not end the tag, <base href> is honoured", () => {
+  const html = `<base href="https://cdn.test/dir/"><a title=">" href="x">x</a>`;
+  assert.deepEqual(extractLinks(html, "https://site.test/").map((l) => l.url), ["https://cdn.test/dir/x"]);
+});
+
+test("isCheckable refuses private hosts, IPs, odd ports and credentials", () => {
+  for (const u of ["http://localhost/", "http://127.0.0.1/", "https://10.0.0.1/", "http://[::1]/", "https://a.internal/", "https://host/", "https://a.com:8080/", "https://u:p@a.com/", "ftp://a.com/"])
+    assert.equal(isCheckable(u), false, u);
+  for (const u of ["https://example.com/", "http://a.b.co.uk/x?y=1", "https://a.com:443/"]) assert.equal(isCheckable(u), true, u);
+});
+
+test("classify and settle", () => {
+  assert.equal(classify(200), "ok");
+  assert.equal(classify(301), "ok");
+  assert.equal(classify(404), "broken");
+  assert.equal(classify(410), "broken");
+  for (const s of [401, 403, 429, 500, 503]) assert.equal(classify(s), "unsure");
+  assert.equal(classify(null), "unsure");
+  assert.equal(settle(null, { state: "unsure", status: 0, error: "network" }), "unsure");
+  assert.equal(settle("unsure", { state: "unsure", status: 0, error: "network" }), "broken");
+  assert.equal(settle("unsure", { state: "unsure", status: 403 }), "unsure");
+  assert.equal(settle("broken", { state: "ok", status: 200 }), "ok");
+});
+
+test("parseSitemap reads urls and tells an index", () => {
+  assert.deepEqual(parseSitemap(`<urlset><url><loc>https://a.test/1</loc></url><url><loc> https://a.test/2?a=1&amp;b=2 </loc></url></urlset>`), {
+    index: false,
+    urls: ["https://a.test/1", "https://a.test/2?a=1&b=2"],
+  });
+  assert.equal(parseSitemap(`<sitemapindex><sitemap><loc>https://a.test/s.xml</loc></sitemap></sitemapindex>`).index, true);
+});
+
+test("checkLink: HEAD then GET fallback, errors become unsure", async () => {
+  const calls: string[] = [];
+  const fake = (async (_u: string, init: RequestInit) => {
+    calls.push(String(init.method));
+    return new Response(null, { status: init.method === "HEAD" ? 405 : 200 });
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await checkLink("https://a.com/x", { fetch: fake }), { state: "ok", status: 200 });
+  assert.deepEqual(calls, ["HEAD", "GET"]);
+  const gone = (async () => new Response(null, { status: 404 })) as unknown as typeof fetch;
+  assert.equal((await checkLink("https://a.com/x", { fetch: gone })).state, "broken");
+  const boom = (async () => {
+    throw new TypeError("fail");
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await checkLink("https://a.com/x", { fetch: boom }), { state: "unsure", status: 0, error: "network" });
+  assert.equal((await checkLink("http://127.0.0.1/", { fetch: fake })).error, "not-checkable");
+});
