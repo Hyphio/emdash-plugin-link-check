@@ -25,6 +25,10 @@ test("isCheckable refuses private hosts, IPs, odd ports and credentials", () => 
   for (const u of ["https://example.com/", "http://a.b.co.uk/x?y=1", "https://a.com:443/"]) assert.equal(isCheckable(u), true, u);
 });
 
+test("isCheckable refuses wildcard DNS names that resolve to the address inside them", () => {
+  for (const u of ["http://127.0.0.1.nip.io/", "https://10.0.0.1.sslip.io/x", "http://127-0-0-1.traefik.me/", "https://app.localtest.me/"]) assert.equal(isCheckable(u), false, u);
+});
+
 test("classify and settle", () => {
   assert.equal(classify(200), "ok");
   assert.equal(classify(301), "ok");

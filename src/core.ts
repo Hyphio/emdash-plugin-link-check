@@ -53,6 +53,10 @@ export function isPublicHost(host: string): boolean {
   const h = host.toLowerCase().replace(/\.$/, "");
   if (!h.includes(".") || h.length > 253) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":") || h.startsWith("[")) return false; // IP literals
+  // Wildcard DNS (127.0.0.1.nip.io, x.10.0.0.1.sslip.io, 127-0-0-1.traefik.me): an address inside the name resolves
+  // to that address, often a private one (SEC-404).
+  if (/(^|\.)\d+\.\d+\.\d+\.\d+\./.test(h)) return false;
+  if (/(^|\.)(nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me)$/.test(h)) return false;
   if (/\.(local|localhost|internal|lan|home|corp|intranet|test|invalid|example)$/.test(h)) return false;
   if (h === "localhost") return false;
   return /^[a-z0-9.-]+$/.test(h) || /^[^\s/]+$/.test(h);
@@ -148,22 +152,38 @@ export type CheckOptions = {
 
 const BROWSER_UA = "Mozilla/5.0 (compatible; HyphioLinkCheck/1.0; +https://hyphio.com/docs/)";
 
+const MAX_HOPS = 5;
+
 /** One link: HEAD first, then GET when a server refuses HEAD (403, 405, 501) or answers it with an error. Redirects are
- *  followed (up to the platform's limit). The body is never read. */
+ *  followed by hand, up to MAX_HOPS, each hop checked with isCheckable first (SEC-404: a public link redirecting to a
+ *  private address is never requested there). The body is never read. */
 export async function checkLink(url: string, options: CheckOptions = {}): Promise<LinkResult> {
   if (!isCheckable(url)) return { state: "unsure", status: 0, error: "not-checkable" };
   const f = options.fetch ?? fetch;
   const timeout = options.timeoutMs ?? 8000;
   const headers = { "user-agent": options.userAgent ?? BROWSER_UA, accept: "*/*" };
-  const attempt = async (method: "HEAD" | "GET") => {
-    const res = await f(url, { method, headers, redirect: "follow", signal: AbortSignal.timeout(timeout) });
-    // The body is not needed: dropping it frees the connection.
-    void res.body?.cancel().catch(() => {});
-    return res.status;
+  const attempt = async (method: "HEAD" | "GET"): Promise<number | "not-checkable"> => {
+    let at = url;
+    for (let hop = 0; ; hop++) {
+      const res = await f(at, { method, headers, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+      // The body is not needed: dropping it frees the connection.
+      void res.body?.cancel().catch(() => {});
+      const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+      if (!location || hop >= MAX_HOPS) return res.status;
+      let next: string;
+      try {
+        next = new URL(location, at).href;
+      } catch {
+        return res.status;
+      }
+      if (!isCheckable(next)) return "not-checkable";
+      at = next;
+    }
   };
   try {
     let status = await attempt("HEAD");
-    if (status >= 400) status = await attempt("GET");
+    if (status !== "not-checkable" && status >= 400) status = await attempt("GET");
+    if (status === "not-checkable") return { state: "unsure", status: 0, error: "not-checkable" };
     return { state: classify(status), status };
   } catch (e) {
     const message = e instanceof Error ? e.name : "error";

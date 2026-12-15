@@ -1,6 +1,6 @@
 {
   "name": "emdash-plugin-link-check",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Broken link checker for EmDash: finds links and images that lead nowhere and lists them in the admin.",
   "type": "module",
   "license": "MIT",
@@ -11,9 +11,9 @@
     "typecheck": "tsc -p ."
   },
   "devDependencies": {
-    "@emdash-cms/blocks": "^1.7.1",
+    "@emdash-cms/blocks": "^1.8.0",
     "@emdash-cms/plugin-cli": "^0.13.9",
-    "emdash": "^1.7.1",
+    "emdash": "^1.8.0",
     "typescript": "^5.9.3",
     "@types/node": "^22.0.0"
   },
