@@ -5,9 +5,9 @@
 // A scan starts when the admin presses "Check now" or a week after the last one. State lives in plugin KV (`scan`, `last`,
 // `next`, `requested`) and the `links` storage collection (see emdash-plugin.jsonc).
 import type { PluginContext, SandboxedPlugin } from "emdash/plugin";
-import { checkLink, isCheckable, settle, type LinkState } from "./core.ts";
+import { checkLink, isCheckable, settle, type LinkResult, type LinkState } from "./core.ts";
 import { idOf, linksInData } from "./content.ts";
-
+import { strings, type Strings } from "./i18n.ts";
 
 // Block Kit JSON written by hand: importing @emdash-cms/blocks would bundle its React renderer (the bundle limit is
 // 256 KB). tests/plugin.test.ts checks every response against that package's validator.
@@ -26,14 +26,26 @@ const TASK = "link-check-tick";
 /** Cron expression, evaluated in UTC: every ten minutes. */
 const SCHEDULE = "*/10 * * * *";
 const WEEK_MS = 7 * 86_400_000;
-const PAGE_SIZE = 25;
-/** Entries pages read in one run, and addresses requested in one run (the runner allows about 30 requests). */
-const PAGES_PER_RUN = 3;
-const CHECKS_PER_RUN = 18;
+const PAGE_SIZE = 18;
+/** A sandboxed run may make about 30 calls, counting every ctx.kv, content, storage and request call. Reading a page of
+ *  entries costs up to PAGE_SIZE + 3 of them, so one run reads one page; a check run spends what is left on requests. */
+const CALLS_PER_RUN = 30;
+/** kv.get of the scan, the query, putMany and kv.set of a check run. */
+const FETCHES_PER_RUN = CALLS_PER_RUN - 5;
+const CHECKS_PER_RUN = 14;
+/** Links one run reads and stores: a run gets 50 ms of CPU, and 18 entries of 200 links took over 100 (SEC-674). */
+const LINKS_PER_RUN = 250;
+/** The sandbox's request bridge drops the abort signal, so a hanging host is cut off here. */
+const LINK_DEADLINE_MS = 10_000;
 const PER_HOST_PER_RUN = 3;
 const LIST_MAX = 50;
+/** A scan that saved no progress for this long is dropped, so "Check now" comes back (SEC-673). Not the scan's age: a big
+ *  site's scan takes days and still moves. */
+const STALLED_MS = 3 * 86_400_000;
 
-type Scan = { id: number; phase: "collect" | "check"; collections: string[]; ci: number; cursor?: string; entries: number };
+/** `at`: when a run last saved progress. `item` and `skip`: the entry of the page the last run stopped in and how many of its
+ *  links are stored. */
+type Scan = { id: number; at?: number; phase: "collect" | "check"; collections: string[]; ci: number; cursor?: string; item?: string; skip?: number; entries: number };
 type LinkRow = { url: string; kind: string; page: string; state: "pending" | LinkState; prev: LinkState | null; status: number; error?: string; checkedAt: number; scan: number };
 type Last = { finishedAt: number; ok: number; broken: number; unsure: number; entries: number };
 
@@ -54,15 +66,16 @@ const plugin: SandboxedPlugin = {
     admin: {
       handler: async (routeCtx, ctx) => {
         const input = routeCtx.input as { type?: string; action_id?: string } | undefined;
+        const t = strings(routeCtx.ui?.locale);
         let toast: { message: string; type: "success" } | undefined;
         if (input?.type === "block_action" && input.action_id === "scan_now") {
           const scan = await ctx.kv.get<Scan>("scan");
           if (!scan) {
             await ctx.kv.set("requested", Date.now());
-            toast = { message: "Check queued. Results show within the hour.", type: "success" };
+            toast = { message: t.queued, type: "success" };
           }
         }
-        return { blocks: await page(ctx), ...(toast && { toast }) };
+        return { blocks: await page(ctx, t), ...(toast && { toast }) };
       },
     },
   },
@@ -73,49 +86,81 @@ type Ctx = PluginContext;
 
 async function tick(ctx: Ctx): Promise<void> {
   let scan = await ctx.kv.get<Scan>("scan");
+  if (scan && !scan.at) {
+    // A scan started by an older version: its clock starts now.
+    scan = { ...scan, at: Date.now() };
+    await ctx.kv.set("scan", scan);
+  } else if (scan && Date.now() - scan.at! > STALLED_MS) {
+    await ctx.kv.delete("scan");
+    scan = null;
+  }
   if (!scan) {
     const [requested, next] = await Promise.all([ctx.kv.get<number>("requested"), ctx.kv.get<number>("next")]);
     if (!requested && next && Date.now() < next) return;
     const collections = (await ctx.schema!.listCollections()).filter((c) => !c.hidden).map((c) => c.slug);
-    scan = { id: Date.now(), phase: "collect", collections, ci: 0, entries: 0 };
+    scan = { id: Date.now(), at: Date.now(), phase: "collect", collections, ci: 0, entries: 0 };
     await ctx.kv.delete("requested");
   }
   if (scan.phase === "collect") scan = await collect(ctx, scan);
-  if (scan.phase === "check") {
+  else if (scan.phase === "check") {
     await check(ctx, scan);
     return;
   }
-  await ctx.kv.set("scan", scan);
+  await ctx.kv.set("scan", { ...scan, at: Date.now() });
 }
 
-/** Reads up to PAGES_PER_RUN pages of entries and stores their links. Moves to `check` after the last collection. */
+/** Reads one page of entries and stores its links, at most LINKS_PER_RUN: the next run goes on in the same page.
+ *  Moves to `check` after the last collection. */
 async function collect(ctx: Ctx, scan: Scan): Promise<Scan> {
-  for (let n = 0; n < PAGES_PER_RUN; n++) {
-    const slug = scan.collections[scan.ci];
-    if (slug === undefined) return { ...scan, phase: "check" };
-    const result = await ctx.content!.list(slug, { limit: PAGE_SIZE, cursor: scan.cursor, where: { status: "published" } });
-    const found = new Map<string, LinkRow>();
-    for (const item of result.items) {
-      const page = (await ctx.content!.getPublicUrl?.(slug, item.id).catch(() => null)) ?? `${slug}/${item.slug ?? item.id}`;
-      for (const l of linksInData(item.data, ctx.site.url)) {
-        if (isCheckable(l.url) && !found.has(l.url)) found.set(l.url, { url: l.url, kind: l.kind, page, state: "pending", prev: null, status: 0, checkedAt: 0, scan: scan.id });
-      }
-    }
-    const ids = new Map<string, string>();
-    for (const url of found.keys()) ids.set(await idOf(url), url);
-    const old = await ctx.storage.links!.getMany([...ids.keys()]);
-    const rows = new Map<string, LinkRow>();
-    for (const [id, url] of ids) {
-      const row = found.get(url)!;
-      const before = old.get(id) as LinkRow | undefined;
-      rows.set(id, before ? { ...before, scan: scan.id, state: "pending", prev: before.state === "pending" ? before.prev : before.state, page: before.page } : row);
-    }
-    if (rows.size) await ctx.storage.links!.putMany([...rows].map(([id, data]) => ({ id, data })));
-    scan = { ...scan, entries: scan.entries + result.items.length, cursor: result.hasMore ? result.cursor : undefined };
-    if (!result.hasMore) scan = { ...scan, ci: scan.ci + 1, cursor: undefined };
-    if (scan.ci >= scan.collections.length) return { ...scan, phase: "check" };
+  const slug = scan.collections[scan.ci];
+  if (slug === undefined) return { ...scan, phase: "check" };
+  const nextCollection: Scan = { ...scan, ci: scan.ci + 1, cursor: undefined, item: undefined, skip: undefined, phase: scan.ci + 1 >= scan.collections.length ? "check" : "collect" };
+  let result: Awaited<ReturnType<NonNullable<Ctx["content"]>["list"]>>;
+  try {
+    result = await ctx.content!.list(slug, { limit: PAGE_SIZE, cursor: scan.cursor, where: { status: "published" } });
+  } catch (e) {
+    // SEC-673: a collection removed during the scan failed here on every tick for good. Any other failure is tried again.
+    if ((await ctx.schema!.listCollections()).some((c) => c.slug === slug)) throw e;
+    return nextCollection;
   }
-  return scan;
+  const found = new Map<string, LinkRow>();
+  // An entry that is gone since the last run: the page is read from its start again, storing a link twice changes nothing.
+  const start = scan.item === undefined ? 0 : Math.max(0, result.items.findIndex((i) => i.id === scan.item));
+  let skip = result.items[start]?.id === scan.item ? (scan.skip ?? 0) : 0;
+  let room = LINKS_PER_RUN;
+  let stop: { item: string; skip: number } | null = null;
+  let done = 0;
+  for (const item of result.items.slice(start)) {
+    if (stop) break;
+    if (room <= 0) {
+      stop = { item: item.id, skip: 0 };
+      break;
+    }
+    const all = linksInData(item.data, ctx.site.url);
+    const part = all.slice(skip, skip + room);
+    room -= part.length;
+    if (skip + part.length < all.length) stop = { item: item.id, skip: skip + part.length };
+    else done++;
+    skip = 0;
+    const links = part.filter((l) => isCheckable(l.url) && !found.has(l.url));
+    if (!links.length) continue;
+    const page = (await ctx.content!.getPublicUrl?.(slug, item.id).catch(() => null)) ?? `${slug}/${item.slug ?? item.id}`;
+    for (const l of links) if (!found.has(l.url)) found.set(l.url, { url: l.url, kind: l.kind, page, state: "pending", prev: null, status: 0, checkedAt: 0, scan: scan.id });
+  }
+  const ids = new Map<string, string>();
+  for (const url of found.keys()) ids.set(await idOf(url), url);
+  const old = ids.size ? await ctx.storage.links!.getMany([...ids.keys()]) : new Map();
+  const rows = new Map<string, LinkRow>();
+  for (const [id, url] of ids) {
+    const row = found.get(url)!;
+    const before = old.get(id) as LinkRow | undefined;
+    // "Found on" follows the content: the page of the first sighting in this scan, not the first one ever.
+    rows.set(id, before ? { ...before, scan: scan.id, state: "pending", prev: before.state === "pending" ? before.prev : before.state, page: before.scan === scan.id ? before.page : row.page } : row);
+  }
+  if (rows.size) await ctx.storage.links!.putMany([...rows].map(([id, data]) => ({ id, data })));
+  const entries = scan.entries + done;
+  if (stop) return { ...scan, ...stop, entries };
+  return result.hasMore ? { ...scan, entries, cursor: result.cursor, item: undefined, skip: undefined } : { ...nextCollection, entries };
 }
 
 /** Checks up to CHECKS_PER_RUN pending links. Returns true when the scan ended. */
@@ -134,15 +179,32 @@ async function check(ctx: Ctx, scan: Scan): Promise<boolean> {
     todo.push(it);
     if (todo.length >= CHECKS_PER_RUN) break;
   }
-  const fetchVia = ((url: string, init?: RequestInit) => ctx.http!.fetch(url, init)) as typeof fetch;
-  const done = await Promise.all(
-    todo.map(async (it) => {
-      const r = await checkLink(it.data.url, { fetch: fetchVia, timeoutMs: 6000 });
-      return { id: it.id, data: { ...it.data, state: settle(it.data.prev, r), status: r.status, error: r.error, checkedAt: Date.now() } as LinkRow };
-    }),
-  );
-  await ctx.storage.links!.putMany(done);
-  await ctx.kv.set("scan", scan);
+  let fetches = 0;
+  const run = async (it: { id: string; data: LinkRow }) => {
+    // A link whose redirect or GET would pass the run's call limit stays pending for the next run.
+    let starved = false;
+    const fetchVia = ((url: string, init?: RequestInit) => {
+      if (fetches >= FETCHES_PER_RUN) {
+        starved = true;
+        return Promise.reject(new Error("out of calls"));
+      }
+      fetches++;
+      return ctx.http!.fetch(url, init);
+    }) as typeof fetch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<LinkResult>((resolve) => (timer = setTimeout(() => resolve({ state: "unsure", status: 0, error: "timeout" }), LINK_DEADLINE_MS)));
+    const r = await Promise.race([checkLink(it.data.url, { fetch: fetchVia, timeoutMs: 6000 }), deadline]);
+    clearTimeout(timer);
+    if (starved) return null;
+    return { id: it.id, data: { ...it.data, state: settle(it.data.prev, r, it.data.error), status: r.status, error: r.error, checkedAt: Date.now() } as LinkRow };
+  };
+  // The first link runs alone, so it always has the calls it needs: started all together, links with several
+  // redirects each took one or two of them, none finished, and every run after tried the same ones again.
+  const first = await run(todo[0]);
+  const results = [first, ...(await Promise.all(todo.slice(1).map(run)))];
+  const done = results.filter((r) => r !== null);
+  if (done.length) await ctx.storage.links!.putMany(done);
+  await ctx.kv.set("scan", { ...scan, at: Date.now() });
   return false;
 }
 
@@ -159,28 +221,29 @@ async function finish(ctx: Ctx, scan: Scan): Promise<void> {
 }
 
 /** The admin page: figures of the last finished scan and the broken and not sure links. */
-async function page(ctx: Ctx) {
-  const [last, scan] = await Promise.all([ctx.kv.get<Last>("last"), ctx.kv.get<Scan>("scan")]);
+async function page(ctx: Ctx, t: Strings) {
+  const [last, scan, requested] = await Promise.all([ctx.kv.get<Last>("last"), ctx.kv.get<Scan>("scan"), ctx.kv.get<number>("requested")]);
   const list = async (state: string) => ((await ctx.storage.links!.query({ where: { state }, limit: LIST_MAX })).items as { id: string; data: LinkRow }[]).map((i) => i.data);
   const [broken, unsure] = await Promise.all([list("broken"), list("unsure")]);
-  const rows = (items: LinkRow[]) => items.map((l) => ({ url: l.url, answer: l.status ? String(l.status) : l.error ?? "no answer", page: l.page }));
+  const rows = (items: LinkRow[]) => items.map((l) => ({ url: l.url, answer: l.status ? String(l.status) : (t.answers[l.error ?? ""] ?? t.noAnswer), page: l.page }));
   const columns = [
-    { key: "url", label: "Link" },
-    { key: "answer", label: "Answer" },
-    { key: "page", label: "Found on" },
+    { key: "url", label: t.link },
+    { key: "answer", label: t.answer },
+    { key: "page", label: t.foundOn },
   ];
-  const out: unknown[] = [blocks.header("Broken links")];
-  if (scan) out.push(blocks.context(`A check is running: ${scan.phase === "collect" ? `read ${scan.entries} entries so far` : "trying each link"}.`));
+  const out: unknown[] = [blocks.header(t.title)];
+  if (scan) out.push(blocks.context(scan.phase === "collect" ? t.reading(scan.entries) : t.trying));
   if (last) {
     out.push(blocks.stats([
-      { label: "Working links", value: String(last.ok) },
-      { label: "Broken", value: String(last.broken) },
-      { label: "Not sure", value: String(last.unsure) },
+      { label: t.working, value: String(last.ok) },
+      { label: t.broken, value: String(last.broken) },
+      { label: t.unsure, value: String(last.unsure) },
     ]));
-    out.push(blocks.context(`Last check ${new Date(last.finishedAt).toISOString().slice(0, 16).replace("T", " ")} UTC, ${last.entries} entries.`));
-  } else if (!scan) out.push(blocks.context("No check has finished yet. Press Check now, or wait for the first weekly run."));
-  if (!scan) out.push(blocks.actions([elements.button("scan_now", "Check now")]));
-  out.push(blocks.section("**To fix**"), blocks.table({ columns, rows: rows(broken), pageActionId: "broken", emptyText: "No broken links." }));
-  out.push(blocks.section("**Not sure** (the other site blocks robots or is slow, open them yourself)"), blocks.table({ columns, rows: rows(unsure), pageActionId: "unsure", emptyText: "Nothing to check." }));
+    out.push(blocks.context(t.lastCheck(new Date(last.finishedAt), last.entries)));
+  } else if (!scan && !requested) out.push(blocks.context(t.noCheckYet));
+  if (!scan) out.push(requested ? blocks.context(t.queuedNote) : blocks.actions([elements.button("scan_now", t.checkNow)]));
+  out.push(blocks.section(t.toFix), blocks.table({ columns, rows: rows(broken), pageActionId: "broken", emptyText: scan ? t.comingBack : last ? t.noBroken : t.notChecked }));
+  out.push(blocks.section(t.unsureNote), blocks.table({ columns, rows: rows(unsure), pageActionId: "unsure", emptyText: scan ? t.comingBack : last ? t.nothingToCheck : t.notChecked }));
+  if (!scan && last && (last.broken > LIST_MAX || last.unsure > LIST_MAX)) out.push(blocks.context(t.listCap(LIST_MAX)));
   return out;
 }

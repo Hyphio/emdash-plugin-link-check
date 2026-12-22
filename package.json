@@ -1,6 +1,6 @@
 {
   "name": "emdash-plugin-link-check",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Broken link checker for EmDash: finds links and images that lead nowhere and lists them in the admin.",
   "type": "module",
   "license": "MIT",

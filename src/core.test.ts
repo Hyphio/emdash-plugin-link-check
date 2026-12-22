@@ -37,9 +37,18 @@ test("classify and settle", () => {
   for (const s of [401, 403, 429, 500, 503]) assert.equal(classify(s), "unsure");
   assert.equal(classify(null), "unsure");
   assert.equal(settle(null, { state: "unsure", status: 0, error: "network" }), "unsure");
-  assert.equal(settle("unsure", { state: "unsure", status: 0, error: "network" }), "broken");
+  assert.equal(settle("unsure", { state: "unsure", status: 0, error: "network" }, "network"), "broken");
+  assert.equal(settle("unsure", { state: "unsure", status: 0, error: "network" }), "unsure");
   assert.equal(settle("unsure", { state: "unsure", status: 403 }), "unsure");
+  assert.equal(settle("broken", { state: "unsure", status: 0, error: "network" }), "broken");
   assert.equal(settle("broken", { state: "ok", status: 200 }), "ok");
+});
+
+test("extractLinks: a long <base href> is not copied into every link", () => {
+  const html = `<base href="https://x.test/${"a".repeat(3000)}/"><a href="1">r</a><a href="https://a.test/ok">a</a>`;
+  assert.deepEqual(extractLinks(html, "https://site.test/").map((l) => l.url), ["https://a.test/ok"]);
+  const near = `<base href="https://x.test/${"a".repeat(1950)}/"><a href="1">r</a><a href="${"b".repeat(100)}">long</a>`;
+  assert.equal(extractLinks(near, "https://site.test/").length, 1);
 });
 
 test("parseSitemap reads urls and tells an index", () => {

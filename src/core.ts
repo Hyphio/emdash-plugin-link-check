@@ -24,11 +24,13 @@ const decodeEntities = (s: string) =>
     })
     .trim();
 
-/** Attribute value of `name` in one tag's text (quoted or bare), or null. Linear: one pass over the tag. */
+/** Value of the first attribute `name` in one start tag's text (quoted or bare), or null. The attributes are read in order,
+ *  so "href=" inside another one's value is not a match (SEC-676). Linear: one pass over the tag. */
 function attr(tag: string, name: string): string | null {
-  const re = new RegExp(`[\\s"'/]${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
-  const m = re.exec(tag);
-  return m ? (m[1] ?? m[2] ?? m[3] ?? "") : null;
+  const re = /([^\s/>=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  re.lastIndex = /^<[^\s/>]*/.exec(tag)?.[0].length ?? 0;
+  for (let m = re.exec(tag); m; m = re.exec(tag)) if (m[1]!.toLowerCase() === name) return m[2] ?? m[3] ?? m[4] ?? "";
+  return null;
 }
 
 /** The end index of the tag that opens at `from` (the first ">" outside quotes), or -1. */
@@ -48,9 +50,43 @@ function tagEnd(html: string, from: number): number {
   return -1;
 }
 
+/** The start tags named in `names`, in page order, read as a browser does: what sits in a comment, a script or style, or
+ *  another tag's attribute is not a tag (SEC-675: removed links and code were checked). Linear: each search starts where
+ *  the last one ended, and one that finds no end takes the rest of the page. */
+function* startTags(html: string, names: ReadonlySet<string>): Generator<{ name: string; tag: string }> {
+  const open = /<!--|<\/?([a-z][^\s/>]*)/gi;
+  for (let m = open.exec(html); m; m = open.exec(html)) {
+    if (!m[1]) {
+      // From the "--" of "<!--": "<!-->" is a whole comment.
+      const close = /--!?>/g;
+      close.lastIndex = m.index + 2;
+      if (!close.exec(html)) return;
+      open.lastIndex = close.lastIndex;
+      continue;
+    }
+    const end = tagEnd(html, m.index);
+    if (end < 0) return;
+    open.lastIndex = end + 1;
+    if (m[0][1] === "/") continue;
+    const name = m[1].toLowerCase();
+    if (names.has(name)) yield { name, tag: html.slice(m.index, end + 1) };
+    if (name === "script" || name === "style") {
+      const close = name === "script" ? /<\/script(?=[\s/>])/gi : /<\/style(?=[\s/>])/gi;
+      close.lastIndex = end + 1;
+      const c = close.exec(html);
+      if (!c) return;
+      open.lastIndex = c.index;
+    }
+  }
+}
+
+const BASE_TAG = new Set(["base"]);
+const LINK_TAGS = new Set(["a", "img"]);
+
 /** Hosts that never belong to a public page: checked before any request goes out (an owner can write any URL). */
 export function isPublicHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/\.$/, "");
+  // SEC-586: every trailing dot (URL parsing keeps "localhost.." as is), or ".local.." passed the suffix rules below.
+  const h = host.toLowerCase().replace(/\.+$/, "");
   if (!h.includes(".") || h.length > 253) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":") || h.startsWith("[")) return false; // IP literals
   // Wildcard DNS (127.0.0.1.nip.io, x.10.0.0.1.sslip.io, 127-0-0-1.traefik.me): an address inside the name resolves
@@ -85,8 +121,9 @@ export function extractLinks(html: string, base: string, max = 500): FoundLink[]
   } catch {
     return [];
   }
-  const baseTag = /<base\b[^>]*>/i.exec(text);
-  const baseHref = baseTag ? attr(baseTag[0], "href") : null;
+  // The first <base> with an href counts for the whole page.
+  let baseHref: string | null = null;
+  if (/<base\b/i.test(text)) for (const { tag } of startTags(text, BASE_TAG)) if ((baseHref = attr(tag, "href"))) break;
   if (baseHref) {
     try {
       root = new URL(decodeEntities(baseHref), root);
@@ -94,15 +131,14 @@ export function extractLinks(html: string, base: string, max = 500): FoundLink[]
       /* keep the page URL */
     }
   }
+  // SEC-715: a long base was copied into every relative link's address (500 KB x 500 links ran out of memory). Past
+  // MAX_URL, relative links are left out (their real address is too long to check); absolute ones are still read.
+  const from = root.href.length > MAX_URL ? undefined : root;
   const seen = new Set<string>();
   const out: FoundLink[] = [];
-  const open = /<(a|img)\b/gi;
-  for (let m = open.exec(text); m && out.length < max; m = open.exec(text)) {
-    const end = tagEnd(text, m.index);
-    if (end < 0) continue;
-    const tag = text.slice(m.index, end + 1);
-    open.lastIndex = end + 1;
-    const isImage = m[1]!.toLowerCase() === "img";
+  for (const { name, tag } of startTags(text, LINK_TAGS)) {
+    if (out.length >= max) break;
+    const isImage = name === "img";
     const raw = attr(tag, isImage ? "src" : "href");
     if (!raw) continue;
     const value = decodeEntities(raw);
@@ -110,14 +146,14 @@ export function extractLinks(html: string, base: string, max = 500): FoundLink[]
     if (/^(mailto|tel|sms|javascript|data|blob|about):/i.test(value)) continue;
     let url: URL;
     try {
-      url = new URL(value, root);
+      url = new URL(value, from);
     } catch {
       continue;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
     url.hash = "";
     const key = url.href;
-    if (seen.has(key)) continue;
+    if (key.length > MAX_URL || seen.has(key)) continue;
     seen.add(key);
     out.push({ url: key, kind: isImage ? "image" : "link" });
   }
@@ -126,10 +162,22 @@ export function extractLinks(html: string, base: string, max = 500): FoundLink[]
 
 /** `<loc>` entries of a sitemap, and whether it is a sitemap index (its entries are sitemaps, not pages). */
 export function parseSitemap(xml: string): { index: boolean; urls: string[] } {
-  const index = /<sitemapindex\b/i.test(xml);
+  const text = xml.slice(0, 5_000_000);
+  const index = /<sitemapindex\b/i.test(text);
   const urls: string[] = [];
-  const re = /<loc>\s*([^<\s][^<]*?)\s*<\/loc>/gi;
-  for (let m = re.exec(xml.slice(0, 5_000_000)); m; m = re.exec(xml)) urls.push(decodeEntities(m[1]!));
+  // SEC: indexOf, not /<loc>\s*([^<\s][^<]*?)\s*<\/loc>/: its lazy value and trailing \s* backtracked over a long blank
+  // run with no "</loc>", quadratic (40 KB of spaces took 0.5 s, the 5 MB cap far more). Same entries: the text from
+  // <loc> to the next "<", kept when that "<" opens </loc> and the text is not blank.
+  const open = /<loc>/gi;
+  for (let m = open.exec(text); m; m = open.exec(text)) {
+    const from = m.index + m[0].length;
+    const lt = text.indexOf("<", from);
+    if (lt < 0) break;
+    if (text.slice(lt, lt + 6).toLowerCase() !== "</loc>") continue;
+    const value = text.slice(from, lt).trim();
+    if (value) urls.push(decodeEntities(value));
+    open.lastIndex = lt + 6;
+  }
   return { index, urls };
 }
 
@@ -137,7 +185,8 @@ export function parseSitemap(xml: string): { index: boolean; urls: string[] } {
  *  caller marks it broken only after it failed in two scans in a row. */
 export function classify(status: number | null): LinkState {
   if (status === null) return "unsure";
-  if (status >= 200 && status < 400) return "ok";
+  // 416: the file is there, it just has no byte to hand out.
+  if ((status >= 200 && status < 400) || status === 416) return "ok";
   if (status === 404 || status === 410) return "broken";
   return "unsure";
 }
@@ -156,7 +205,7 @@ const MAX_HOPS = 5;
 
 /** One link: HEAD first, then GET when a server refuses HEAD (403, 405, 501) or answers it with an error. Redirects are
  *  followed by hand, up to MAX_HOPS, each hop checked with isCheckable first (SEC-404: a public link redirecting to a
- *  private address is never requested there). The body is never read. */
+ *  private address is never requested there). The body is never used. */
 export async function checkLink(url: string, options: CheckOptions = {}): Promise<LinkResult> {
   if (!isCheckable(url)) return { state: "unsure", status: 0, error: "not-checkable" };
   const f = options.fetch ?? fetch;
@@ -165,7 +214,8 @@ export async function checkLink(url: string, options: CheckOptions = {}): Promis
   const attempt = async (method: "HEAD" | "GET"): Promise<number | "not-checkable"> => {
     let at = url;
     for (let hop = 0; ; hop++) {
-      const res = await f(at, { method, headers, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+      // GET asks for one byte: the sandbox's bridge reads the whole body (8 MB cap) and a bigger file threw.
+      const res = await f(at, { method, headers: method === "GET" ? { ...headers, range: "bytes=0-0" } : headers, redirect: "manual", signal: AbortSignal.timeout(timeout) });
       // The body is not needed: dropping it frees the connection.
       void res.body?.cancel().catch(() => {});
       const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
@@ -186,15 +236,19 @@ export async function checkLink(url: string, options: CheckOptions = {}): Promis
     if (status === "not-checkable") return { state: "unsure", status: 0, error: "not-checkable" };
     return { state: classify(status), status };
   } catch (e) {
-    const message = e instanceof Error ? e.name : "error";
-    return { state: "unsure", status: 0, error: message === "TimeoutError" ? "timeout" : "network" };
+    if (e instanceof Error && e.name === "TimeoutError") return { state: "unsure", status: 0, error: "timeout" };
+    // SEC-677: the server answered, with a whole file over the sandbox bridge's body limit (HEAD refused, Range ignored).
+    // As "network" the second scan called a working download broken (settle).
+    const tooLarge = e instanceof Error && /exceeds (the|its) (\d+ )?byte limit/i.test(e.message);
+    return { state: "unsure", status: 0, error: tooLarge ? "too-large" : "network" };
   }
 }
 
-/** The next state of a link after a new result. A link `unsure` twice in a row from a network failure becomes broken
+/** The next state of a link after a new result. A link `unsure` twice in a row from a network failure (`previousError`)
+ *  becomes broken
  *  (a host that does not exist stays unreachable), a 403/429/5xx never does, whatever the count. */
-export function settle(previous: LinkState | null, result: LinkResult): LinkState {
+export function settle(previous: LinkState | null, result: LinkResult, previousError?: string | null): LinkState {
   if (result.state !== "unsure") return result.state;
-  if (result.error === "network" && previous === "unsure") return "broken";
+  if (result.error === "network" && (previous === "broken" || (previous === "unsure" && previousError === "network"))) return "broken";
   return "unsure";
 }

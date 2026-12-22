@@ -41,7 +41,7 @@ function fakeCtx(entries: Record<string, { id: string; slug: string; data: Recor
   return { ctx, kv, rows, calls };
 }
 const tick = (ctx: unknown) => (plugin.hooks!.cron as unknown as (e: unknown, c: unknown) => Promise<void>)({ name: "link-check-tick", scheduledAt: "" }, ctx);
-const admin = (ctx: unknown, input?: unknown) => (plugin.routes!.admin!.handler as unknown as (r: unknown, c: unknown) => Promise<{ blocks: unknown[] }>)({ input }, ctx);
+const admin = (ctx: unknown, input?: unknown, locale?: string) => (plugin.routes!.admin!.handler as unknown as (r: unknown, c: unknown) => Promise<{ blocks: unknown[]; toast?: { message: string } }>)({ input, ui: locale ? { locale } : undefined }, ctx);
 
 test("linksInData reads Portable Text marks, HTML and Markdown strings", () => {
   const data = {
@@ -80,4 +80,34 @@ test("the admin page is valid Block Kit and lists the broken link", async () => 
   const queued = await admin(ctx, { type: "block_action", action_id: "scan_now" });
   assert.equal(typeof kv.get("requested"), "number");
   assert.equal(validateBlocks(queued.blocks as never).valid, true);
+});
+
+test("the admin page follows the admin's language: Vietnamese, else English", async () => {
+  const { ctx } = fakeCtx({ posts: [] }, {});
+  const vi = await admin(ctx, { type: "block_action", action_id: "scan_now" }, "vi-VN");
+  assert.equal(validateBlocks(vi.blocks as never).valid, true);
+  assert.match(JSON.stringify(vi.blocks), /Link hỏng/);
+  assert.match(vi.toast!.message, /Đã xếp lịch/);
+  assert.match(JSON.stringify((await admin(ctx, undefined, "fr")).blocks), /Broken links/);
+});
+
+// PERF-648, PERF-649: a sandboxed run gets about 30 calls; a big site and redirecting links stay inside it.
+test("no run makes more than 30 calls, and a scan of many redirecting links still ends", async () => {
+  const marks = (i: number) => [{ markDefs: [{ _type: "link", href: `https://h${i}.example.com/a` }] }];
+  const entries = Array.from({ length: 18 }, (_, i) => ({ id: String(i), slug: `p${i}`, data: { body: marks(i) } }));
+  const { ctx, kv } = fakeCtx({ posts: entries }, {});
+  ctx.http.fetch = async (url: string) =>
+    url.endsWith("/a") ? new Response(null, { status: 301, headers: { location: url.replace(/a$/, "b") } }) : new Response(null, { status: 200 });
+  let calls = 0;
+  const count = (o: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(o)) if (typeof v === "function") o[k] = (...args: unknown[]) => (calls++, (v as (...a: unknown[]) => unknown)(...args));
+  };
+  for (const o of [ctx.kv, ctx.content, ctx.http, ctx.schema, ctx.storage.links]) count(o as Record<string, unknown>);
+  await kv.set("requested", Date.now());
+  for (let i = 0; i < 20 && !kv.has("last"); i++) {
+    calls = 0;
+    await tick(ctx);
+    assert.ok(calls <= 30, `run ${i}: ${calls} calls`);
+  }
+  assert.equal((kv.get("last") as { ok: number }).ok, 18);
 });

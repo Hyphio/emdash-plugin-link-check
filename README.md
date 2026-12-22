@@ -9,14 +9,15 @@ Made by [Hyphio](https://hyphio.com), managed EmDash hosting on Cloudflare. Hyph
 - Reads every published entry of every visible collection, in small slices, and collects the links and images in them (Portable Text link marks, HTML and Markdown).
 - Asks each address once from your site (a `HEAD` request, then `GET` when the other site refuses `HEAD`) and keeps the verdict.
 - Shows three figures in **Broken links** in the admin: working, broken and not sure, with the page each link was found on.
-- Runs by itself once a week. **Check now** starts a scan at once.
+- Speaks the admin's language: English or Vietnamese (other languages see English; the menu label stays English).
+- Runs by itself once a week. **Check now** queues a scan that starts within 10 minutes; a big site takes hours.
 
 ## What the verdicts mean
 
 | Verdict | Meaning |
 |---|---|
 | Working | The address opens (any answer from 200 to 399, redirects followed) |
-| Broken | The page answers 404 or 410, or the address could not be reached in two scans in a row |
+| Broken | The page answers 404 or 410, or the address could not be reached now and in the check before |
 | Not sure | The other site refused (401, 403, 429), failed (5xx) or was too slow. Never called broken, because many sites block robots that a browser opens fine |
 
 ## Install
@@ -41,8 +42,9 @@ The plugin writes nothing to your content. Its results live in its own storage.
 ## Limits
 
 - It sees links stored in your content, not links a theme or script builds at render time, and nothing behind a sign-in.
-- A sandboxed plugin may make about 30 requests a run, so a big site is checked in many small slices. 1,000 links take about a day, never a burst.
-- At most three requests per host in a run, so a page full of links to one website does not hit it hard.
+- A sandboxed plugin may make about 30 requests a run, so a big site is checked in many small slices. 1,000 links spread over many websites take about a day; links to your own site are checked about 400 a day. Never a burst.
+- At most three links per website in a run, so a page full of links to one website does not hit it hard.
+- The admin page lists the first 50 broken and the first 50 not sure links. Fix some and the next scan shows more.
 - Ignoring a link is not in this version.
 
 ## Develop
