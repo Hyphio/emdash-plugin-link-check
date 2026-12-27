@@ -35,7 +35,12 @@ function markdownUrlEnd(text: string, from: number, angle: boolean): number {
 /** Every link and image address in an entry's `data`, absolute, once each. Relative addresses are read against `base`. */
 export function linksInData(data: unknown, base: string): FoundLink[] {
   const seen = new Map<string, FoundLink>();
+  // COST-562: each written address is resolved once, as in core.ts (SEC-759): 1 MB of one repeated Markdown link took
+  // twice the plugin's CPU limit.
+  const raws = new Set<string>();
   const add = (raw: string, kind: "link" | "image") => {
+    if (raws.has(raw)) return;
+    raws.add(raw);
     let url: URL;
     try {
       url = new URL(raw, base);
@@ -44,13 +49,15 @@ export function linksInData(data: unknown, base: string): FoundLink[] {
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
     url.hash = "";
+    if (url.href.length > 2000) return; // as extractLinks: no row or request for a runaway address
     if (!seen.has(url.href)) seen.set(url.href, { url: url.href, kind });
   };
   let nodes = 0;
-  const walk = (value: unknown, key: string | null): void => {
-    if (++nodes > MAX_NODES || value === null || value === undefined) return;
+  // Depth too: MAX_NODES does not bound the stack, and a few thousand nested arrays stopped every scan of the site.
+  const walk = (value: unknown, key: string | null, depth: number): void => {
+    if (++nodes > MAX_NODES || depth > 100 || value === null || value === undefined) return;
     if (typeof value === "string") {
-      if (key && LINK_KEYS.has(key) && /^(https?:\/\/|\/(?!\/))/.test(value.trim())) {
+      if (key && LINK_KEYS.has(key) && /^(https?:\/\/|\/)/i.test(value.trim())) {
         add(value.trim(), key === "src" ? "image" : "link");
       } else if (/<(?:a|img)[\s/]/i.test(value)) {
         for (const l of extractLinks(value, base)) seen.set(l.url, seen.get(l.url) ?? l);
@@ -64,12 +71,12 @@ export function linksInData(data: unknown, base: string): FoundLink[] {
       return;
     }
     if (Array.isArray(value)) {
-      for (const v of value) walk(v, key);
+      for (const v of value) walk(v, key, depth + 1);
       return;
     }
-    if (typeof value === "object") for (const [k, v] of Object.entries(value as Record<string, unknown>)) walk(v, k);
+    if (typeof value === "object") for (const [k, v] of Object.entries(value as Record<string, unknown>)) walk(v, k, depth + 1);
   };
-  walk(data, null);
+  walk(data, null, 0);
   return [...seen.values()];
 }
 

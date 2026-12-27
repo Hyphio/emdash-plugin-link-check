@@ -7,7 +7,7 @@
   "license": "MIT",
   "author": { "name": "Hyphio", "url": "https://hyphio.com" },
   "security": { "email": "abuse@hyphio.com" },
-  "description": "Finds broken links and missing images in your published content and lists them in the admin.",
+  "description": "Catch dead links and missing images before your readers do. A free weekly check, right inside your EmDash admin.",
   // Reads published content (`content:read`, `schema:read`) and asks each link once from the site (`network:request:unrestricted`:
   // the addresses are the ones your own content links to, so no fixed host list can exist).
   "capabilities": ["content:read", "schema:read", "network:request:unrestricted"],
@@ -17,5 +17,22 @@
   },
   "admin": {
     "pages": [{ "path": "/links", "label": "Broken links", "icon": "link" }]
+  },
+  "name": "Broken Link Checker",
+  "keywords": ["broken links", "link checker", "seo", "404", "images"],
+  // Shown on the registry page. The text updates with `emdash-plugin update-package`; images only with a new release.
+  "sections": {
+    "description": { "file": "listing/description.md" },
+    "installation": { "file": "listing/installation.md" },
+    "faq": { "file": "listing/faq.md" },
+    "changelog": { "file": "listing/changelog.md" },
+    "security": { "file": "listing/security.md" }
+  },
+  "release": {
+    "artifacts": {
+      "icon": { "file": "listing/icon.png" },
+      "banner": { "file": "listing/banner.png" },
+      "screenshots": [{ "file": "listing/screenshot-1.png" }, { "file": "listing/screenshot-2.png" }]
+    }
   }
 }

@@ -12,6 +12,9 @@ export type FoundLink = { url: string; kind: "link" | "image" };
 
 const MAX_URL = 2000;
 const MAX_HTML = 1_000_000;
+/** Characters one page's addresses may cost to resolve (each one costs its own length and the base's). A MAX_HTML page has
+ *  at most 100,000 links (10 characters each), so with a base of up to 90 characters no page reaches it. */
+const MAX_RESOLVE = 10_000_000;
 
 const decodeEntities = (s: string) =>
   s
@@ -86,14 +89,18 @@ const LINK_TAGS = new Set(["a", "img"]);
 /** Hosts that never belong to a public page: checked before any request goes out (an owner can write any URL). */
 export function isPublicHost(host: string): boolean {
   // SEC-586: every trailing dot (URL parsing keeps "localhost.." as is), or ".local.." passed the suffix rules below.
-  const h = host.toLowerCase().replace(/\.+$/, "");
+  // SEC-758: length first (253 and the root dot) and no /\.+$/: on "a.....b" it was quadratic, 1.4 s for one page's links.
+  if (host.length > 254) return false;
+  let end = host.length;
+  while (end > 0 && host[end - 1] === ".") end--;
+  const h = host.slice(0, end).toLowerCase();
   if (!h.includes(".") || h.length > 253) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":") || h.startsWith("[")) return false; // IP literals
   // Wildcard DNS (127.0.0.1.nip.io, x.10.0.0.1.sslip.io, 127-0-0-1.traefik.me): an address inside the name resolves
   // to that address, often a private one (SEC-404).
   if (/(^|\.)\d+\.\d+\.\d+\.\d+\./.test(h)) return false;
   if (/(^|\.)(nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me)$/.test(h)) return false;
-  if (/\.(local|localhost|internal|lan|home|corp|intranet|test|invalid|example)$/.test(h)) return false;
+  if (/\.(local|localhost|localdomain|internal|lan|home|corp|intranet|test|invalid|example|arpa)$/.test(h)) return false;
   if (h === "localhost") return false;
   return /^[a-z0-9.-]+$/.test(h) || /^[^\s/]+$/.test(h);
 }
@@ -135,6 +142,11 @@ export function extractLinks(html: string, base: string, max = 500): FoundLink[]
   // MAX_URL, relative links are left out (their real address is too long to check); absolute ones are still read.
   const from = root.href.length > MAX_URL ? undefined : root;
   const seen = new Set<string>();
+  // SEC-759: a value is resolved once. 99,000 times the same link against a 1,900-character base took 0.9 s. What follows
+  // "#" is dropped below, so "b#1" and "b#2" are one value ("b" is another: "b #1" keeps its space, "b " does not).
+  const tried = new Set<string>();
+  const baseCost = from?.href.length ?? 0;
+  let cost = 0;
   const out: FoundLink[] = [];
   for (const { name, tag } of startTags(text, LINK_TAGS)) {
     if (out.length >= max) break;
@@ -144,6 +156,12 @@ export function extractLinks(html: string, base: string, max = 500): FoundLink[]
     const value = decodeEntities(raw);
     if (!value || value.startsWith("#") || value.length > MAX_URL) continue;
     if (/^(mailto|tel|sms|javascript|data|blob|about):/i.test(value)) continue;
+    const hash = value.indexOf("#");
+    const once = hash < 0 ? value : value.slice(0, hash + 1);
+    if (tried.has(once)) continue;
+    tried.add(once);
+    // Different spellings of one address ("./b", "././b") still cost a resolve each.
+    if ((cost += baseCost + value.length) > MAX_RESOLVE) break;
     let url: URL;
     try {
       url = new URL(value, from);
@@ -211,15 +229,25 @@ export async function checkLink(url: string, options: CheckOptions = {}): Promis
   const f = options.fetch ?? fetch;
   const timeout = options.timeoutMs ?? 8000;
   const headers = { "user-agent": options.userAgent ?? BROWSER_UA, accept: "*/*" };
-  const attempt = async (method: "HEAD" | "GET"): Promise<number | "not-checkable"> => {
+  const attempt = async (method: "HEAD" | "GET"): Promise<number | "not-checkable" | "too-many-redirects" | "odd-status"> => {
     let at = url;
     for (let hop = 0; ; hop++) {
       // GET asks for one byte: the sandbox's bridge reads the whole body (8 MB cap) and a bigger file threw.
-      const res = await f(at, { method, headers: method === "GET" ? { ...headers, range: "bytes=0-0" } : headers, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+      let res: Response;
+      try {
+        res = await f(at, { method, headers: method === "GET" ? { ...headers, range: "bytes=0-0" } : headers, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+      } catch (e) {
+        // The server answered with a status no Response can hold (LinkedIn's 999 to robots): EmDash's sandbox wrapper throws
+        // on it. As "network" the second scan called a working link broken (settle).
+        if (e instanceof Error && (e.name === "RangeError" || /range (of )?200 to 599/i.test(e.message))) return "odd-status";
+        throw e;
+      }
       // The body is not needed: dropping it frees the connection.
       void res.body?.cancel().catch(() => {});
       const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
-      if (!location || hop >= MAX_HOPS) return res.status;
+      if (!location) return res.status;
+      // SEC-871: a loop, or a chain past the cap, never reached a page: a browser gives up too, so it is not "working".
+      if (hop >= MAX_HOPS) return "too-many-redirects";
       let next: string;
       try {
         next = new URL(location, at).href;
@@ -232,8 +260,8 @@ export async function checkLink(url: string, options: CheckOptions = {}): Promis
   };
   try {
     let status = await attempt("HEAD");
-    if (status !== "not-checkable" && status >= 400) status = await attempt("GET");
-    if (status === "not-checkable") return { state: "unsure", status: 0, error: "not-checkable" };
+    if (status === "odd-status" || (typeof status === "number" && status >= 400)) status = await attempt("GET");
+    if (typeof status === "string") return { state: "unsure", status: 0, error: status };
     return { state: classify(status), status };
   } catch (e) {
     if (e instanceof Error && e.name === "TimeoutError") return { state: "unsure", status: 0, error: "timeout" };
