@@ -7,7 +7,7 @@
   "license": "MIT",
   "author": { "name": "Hyphio", "url": "https://hyphio.com" },
   "security": { "email": "abuse@hyphio.com" },
-  "description": "Catch dead links and missing images before your readers do. A free weekly check, right inside your EmDash admin.",
+  "description": "Catch dead links and broken image addresses before your readers do. A free weekly check, right inside your EmDash admin.",
   // Reads published content (`content:read`, `schema:read`) and asks each link once from the site (`network:request:unrestricted`:
   // the addresses are the ones your own content links to, so no fixed host list can exist).
   "capabilities": ["content:read", "schema:read", "network:request:unrestricted"],

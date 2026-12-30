@@ -99,8 +99,8 @@ export function isPublicHost(host: string): boolean {
   // Wildcard DNS (127.0.0.1.nip.io, x.10.0.0.1.sslip.io, 127-0-0-1.traefik.me): an address inside the name resolves
   // to that address, often a private one (SEC-404).
   if (/(^|\.)\d+\.\d+\.\d+\.\d+\./.test(h)) return false;
-  if (/(^|\.)(nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me)$/.test(h)) return false;
-  if (/\.(local|localhost|localdomain|internal|lan|home|corp|intranet|test|invalid|example|arpa)$/.test(h)) return false;
+  if (/(^|\.)(nip\.io|sslip\.io|xip\.io|traefik\.me|localtest\.me|lvh\.me|localhost\.direct|vcap\.me)$/.test(h)) return false;
+  if (/\.(local|localhost|localdomain|internal|lan|home|corp|intranet|svc|test|invalid|example|arpa)$/.test(h)) return false;
   if (h === "localhost") return false;
   return /^[a-z0-9.-]+$/.test(h) || /^[^\s/]+$/.test(h);
 }
@@ -231,11 +231,13 @@ export async function checkLink(url: string, options: CheckOptions = {}): Promis
   const headers = { "user-agent": options.userAgent ?? BROWSER_UA, accept: "*/*" };
   const attempt = async (method: "HEAD" | "GET"): Promise<number | "not-checkable" | "too-many-redirects" | "odd-status"> => {
     let at = url;
+    // One clock for the whole redirect chain: per hop, a slow chain of MAX_HOPS could hold a run for minutes.
+    const signal = AbortSignal.timeout(timeout);
     for (let hop = 0; ; hop++) {
       // GET asks for one byte: the sandbox's bridge reads the whole body (8 MB cap) and a bigger file threw.
       let res: Response;
       try {
-        res = await f(at, { method, headers: method === "GET" ? { ...headers, range: "bytes=0-0" } : headers, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+        res = await f(at, { method, headers: method === "GET" ? { ...headers, range: "bytes=0-0" } : headers, redirect: "manual", signal });
       } catch (e) {
         // The server answered with a status no Response can hold (LinkedIn's 999 to robots): EmDash's sandbox wrapper throws
         // on it. As "network" the second scan called a working link broken (settle).
@@ -265,6 +267,8 @@ export async function checkLink(url: string, options: CheckOptions = {}): Promis
     return { state: classify(status), status };
   } catch (e) {
     if (e instanceof Error && e.name === "TimeoutError") return { state: "unsure", status: 0, error: "timeout" };
+    // EmDash refuses a name that resolves to a private address: we cannot check it, which is not "broken".
+    if (e instanceof Error && /non-public IP address/i.test(e.message)) return { state: "unsure", status: 0, error: "not-checkable" };
     // SEC-677: the server answered, with a whole file over the sandbox bridge's body limit (HEAD refused, Range ignored).
     // As "network" the second scan called a working download broken (settle).
     const tooLarge = e instanceof Error && /exceeds (the|its) (\d+ )?byte limit/i.test(e.message);

@@ -5,7 +5,7 @@
 // A scan starts when the admin presses "Check now" or a week after the last one. State lives in plugin KV (`scan`, `last`,
 // `next`, `requested`) and the `links` storage collection (see emdash-plugin.jsonc).
 import type { PluginContext, SandboxedPlugin } from "emdash/plugin";
-import { checkLink, isCheckable, settle, type LinkResult, type LinkState } from "./core.ts";
+import { checkLink, settle, type LinkResult, type LinkState } from "./core.ts";
 import { idOf, linksInData } from "./content.ts";
 import { strings, type Strings } from "./i18n.ts";
 
@@ -33,8 +33,12 @@ const CALLS_PER_RUN = 30;
 /** kv.get of the scan, the query, putMany and kv.set of a check run. */
 const FETCHES_PER_RUN = CALLS_PER_RUN - 5;
 const CHECKS_PER_RUN = 14;
+const PARALLEL_LINKS = 5;
 /** Links one run reads and stores: a run gets 50 ms of CPU, and 18 entries of 200 links took over 100 (SEC-674). */
 const LINKS_PER_RUN = 250;
+/** PERF-1072: LINKS_PER_RUN does not bound the text parsed: 18 long HTML entries of 200 KB took 54 ms of the run's 50,
+ *  and a run that dies starts the same page again. Past this many characters the next run goes on. */
+const CHARS_PER_RUN = 1_000_000;
 /** SEC-873: stored links a scan, as Hyphio's own scheduler keeps (LINKS_PER_SITE): a site stuffed with links grew the
  *  plugin's storage without end, and its check took weeks. */
 const LINKS_PER_SCAN = 5_000;
@@ -49,8 +53,8 @@ const STALLED_MS = 3 * 86_400_000;
 
 /** `at`: when a run last saved progress. `item` and `skip`: the entry of the page the last run stopped in and how many of its
  *  links are stored. */
-type Scan = { id: number; at?: number; phase: "collect" | "check"; collections: string[]; ci: number; cursor?: string; item?: string; skip?: number; entries: number; links?: number; capped?: boolean };
-type LinkRow = { url: string; kind: string; page: string; state: "pending" | LinkState; prev: LinkState | null; status: number; error?: string; checkedAt: number; scan: number };
+type Scan = { id: number; at?: number; phase: "collect" | "check"; failing?: string; collections: string[]; ci: number; cursor?: string; item?: string; skip?: number; entries: number; links?: number; capped?: boolean };
+type LinkRow = { url: string; kind: string; page: string; also?: string[]; more?: boolean; state: "pending" | "was-broken" | "was-unsure" | LinkState; prev: LinkState | null; status: number; error?: string; checkedAt: number; scan: number };
 type Last = { finishedAt: number; ok: number; broken: number; unsure: number; entries: number; capped?: boolean };
 
 const plugin: SandboxedPlugin = {
@@ -61,9 +65,13 @@ const plugin: SandboxedPlugin = {
     "plugin:deactivate": async (_event, ctx) => {
       await ctx.cron?.cancel(TASK);
     },
-    cron: async (event, ctx) => {
-      if (event.name !== TASK) return;
-      await tick(ctx);
+    // A hook gets 5 s by default; one link alone may take 10 s, and a cut-off run is logged as failed.
+    cron: {
+      timeout: 30_000,
+      handler: async (event, ctx) => {
+        if (event.name !== TASK) return;
+        await tick(ctx);
+      },
     },
   },
   routes: {
@@ -107,14 +115,31 @@ async function tick(ctx: Ctx): Promise<void> {
     if (!requested && next && Date.now() < next) return;
     const collections = (await ctx.schema!.listCollections()).filter((c) => !c.hidden).map((c) => c.slug);
     scan = { id: Date.now(), at: Date.now(), phase: "collect", collections, ci: 0, entries: 0 };
+    // Saved before the first read: a read that fails would otherwise drop the request without a trace.
+    await ctx.kv.set("scan", scan);
     await ctx.kv.delete("requested");
   }
-  if (scan.phase === "collect") scan = await collect(ctx, scan);
-  else if (scan.phase === "check") {
+  if (scan.phase === "collect") {
+    const { failing: _, ...clean } = scan;
+    try {
+      scan = await collect(ctx, clean);
+    } catch (e) {
+      await ctx.kv.set("scan", { ...scan, failing: scan.collections[scan.ci] });
+      throw e;
+    }
+  } else if (scan.phase === "check") {
     await check(ctx, scan);
     return;
   }
   await ctx.kv.set("scan", { ...scan, at: Date.now() });
+}
+
+/** Adds another page to a link's "Found on" (three at most, then `more`). False when the row does not change. */
+function addPage(row: LinkRow, page: string): boolean {
+  if (row.more || page === row.page || row.also?.includes(page)) return false;
+  if ((row.also?.length ?? 0) >= 2) row.more = true;
+  else row.also = [...(row.also ?? []), page];
+  return true;
 }
 
 /** Reads one page of entries and stores its links, at most LINKS_PER_RUN: the next run goes on in the same page.
@@ -138,9 +163,12 @@ async function collect(ctx: Ctx, scan: Scan): Promise<Scan> {
   let room = LINKS_PER_RUN;
   let stop: { item: string; skip: number } | null = null;
   let done = 0;
+  let chars = 0;
   for (const item of result.items.slice(start)) {
     if (stop) break;
-    if (room <= 0) {
+    chars += JSON.stringify(item.data).length;
+    // The first entry is always read, however long it is.
+    if (room <= 0 || (chars > CHARS_PER_RUN && done > 0)) {
       stop = { item: item.id, skip: 0 };
       break;
     }
@@ -153,28 +181,42 @@ async function collect(ctx: Ctx, scan: Scan): Promise<Scan> {
     if (skip + part.length < all.length) stop = { item: item.id, skip: skip + part.length };
     else done++;
     skip = 0;
-    const links = part.filter((l) => isCheckable(l.url) && !found.has(l.url));
+    // UX-1637: a private or local address is listed too (checkLink says "Not sure: private address" without asking it),
+    // so a dead link to the old dev or staging site is not left out of the report.
+    const links = part;
     if (!links.length) continue;
     const page = url ?? `${slug}/${item.slug ?? item.id}`;
-    for (const l of links) if (!found.has(l.url)) found.set(l.url, { url: l.url, kind: l.kind, page, state: "pending", prev: null, status: 0, checkedAt: 0, scan: scan.id });
+    for (const l of links) {
+      const row = found.get(l.url);
+      if (row) addPage(row, page);
+      else found.set(l.url, { url: l.url, kind: l.kind, page, state: "pending", prev: null, status: 0, checkedAt: 0, scan: scan.id });
+    }
   }
   const ids = new Map<string, string>();
   for (const url of found.keys()) ids.set(await idOf(url), url);
   const old = ids.size ? await ctx.storage.links!.getMany([...ids.keys()]) : new Map();
   const rows = new Map<string, LinkRow>();
+  /** Rows of this scan that only gained a page: counted against LINKS_PER_SCAN already. */
+  const again = new Map<string, LinkRow>();
   for (const [id, url] of ids) {
     const row = found.get(url)!;
     const before = old.get(id) as LinkRow | undefined;
-    // COST-548: already stored by this scan (a link many entries share): the same row, not written again.
-    if (before?.scan === scan.id) continue;
-    // "Found on" follows the content: the page of the first sighting in this scan, not the first one ever.
+    // COST-548: already stored by this scan (a link many entries share): written again only for a page it did not list.
+    if (before?.scan === scan.id) {
+      const merged = { ...before };
+      if ([row.page, ...(row.also ?? [])].map((p) => addPage(merged, p)).includes(true)) again.set(id, merged);
+      continue;
+    }
+    // "Found on" follows the content: the pages of this scan, not the first ones ever.
     if ((scan.links ?? 0) + rows.size >= LINKS_PER_SCAN) {
       scan = { ...scan, capped: true };
-      break;
+      continue;
     }
-    rows.set(id, before ? { ...before, scan: scan.id, state: "pending", prev: before.state === "pending" ? before.prev : before.state, page: row.page } : row);
+    // UX-1276: a link listed as broken or not sure stays listed until this scan checks it again.
+    const prev = before?.state === "pending" ? before.prev : before ? (before.state.replace("was-", "") as LinkState) : null;
+    rows.set(id, before ? { ...before, scan: scan.id, state: prev === "broken" || prev === "unsure" ? `was-${prev}` : "pending", prev, page: row.page, also: row.also, more: row.more } : row);
   }
-  if (rows.size) await ctx.storage.links!.putMany([...rows].map(([id, data]) => ({ id, data })));
+  if (rows.size || again.size) await ctx.storage.links!.putMany([...rows, ...again].map(([id, data]) => ({ id, data })));
   const entries = scan.entries + done;
   scan = { ...scan, links: (scan.links ?? 0) + rows.size };
   if (scan.capped) return { ...scan, entries, phase: "check" };
@@ -184,7 +226,7 @@ async function collect(ctx: Ctx, scan: Scan): Promise<Scan> {
 
 /** Checks up to CHECKS_PER_RUN pending links. Returns true when the scan ended. */
 async function check(ctx: Ctx, scan: Scan): Promise<boolean> {
-  const pending = await ctx.storage.links!.query({ where: { scan: scan.id, state: "pending" }, limit: 100 });
+  const pending = await ctx.storage.links!.query({ where: { scan: scan.id, state: { in: ["pending", "was-broken", "was-unsure"] } }, limit: 100 });
   if (!pending.items.length) {
     await finish(ctx, scan);
     return true;
@@ -220,10 +262,19 @@ async function check(ctx: Ctx, scan: Scan): Promise<boolean> {
     if (starved) return null;
     return { id: it.id, data: { ...it.data, state: settle(it.data.prev, r, it.data.error), status: r.status, error: r.error, checkedAt: Date.now() } as LinkRow };
   };
+  const started = Date.now();
   // The first link runs alone, so it always has the calls it needs: started all together, links with several
   // redirects each took one or two of them, none finished, and every run after tried the same ones again.
   const first = await run(todo[0]);
-  const results = [first, ...(await Promise.all(todo.slice(1).map(run)))];
+  // PERF-1143: PARALLEL_LINKS at a time. A Worker has 6 open connections, and all 13 started together spent their
+  // 10 s deadline queued behind hanging hosts, so healthy links were saved as "timeout".
+  const results = [first];
+  const rest = todo.slice(1);
+  await Promise.all(Array.from({ length: PARALLEL_LINKS }, async () => {
+    // The sandbox ends a run at 30 s and nothing is saved then: stop taking links while the last ones can still
+    // finish (10 s each). The rest stay pending for the next run.
+    for (let it = rest.shift(); it && Date.now() - started < 17_000; it = rest.shift()) results.push(await run(it));
+  }));
   const done = results.filter((r) => r !== null);
   if (done.length) await ctx.storage.links!.putMany(done);
   await ctx.kv.set("scan", { ...scan, at: Date.now() });
@@ -247,16 +298,18 @@ async function finish(ctx: Ctx, scan: Scan): Promise<void> {
 /** The admin page: figures of the last finished scan and the broken and not sure links. */
 async function page(ctx: Ctx, t: Strings) {
   const [last, scan, requested] = await Promise.all([ctx.kv.get<Last>("last"), ctx.kv.get<Scan>("scan"), ctx.kv.get<number>("requested")]);
-  const list = (state: string) => ctx.storage.links!.query({ where: { state }, limit: LIST_MAX });
+  const list = (state: string) => ctx.storage.links!.query({ where: { state: { in: [state, `was-${state}`] } }, limit: LIST_MAX });
   const [broken, unsure] = await Promise.all([list("broken"), list("unsure")]);
-  const rows = (found: { items: unknown[] }) => (found.items as { data: LinkRow }[]).map(({ data: l }) => ({ url: l.url, answer: l.status ? String(l.status) : (t.answers[l.error ?? ""] ?? t.noAnswer), page: l.page }));
+  const rows = (found: { items: unknown[] }) => (found.items as { data: LinkRow }[]).map(({ data: l }) => ({ url: l.url, answer: l.status ? t.status(l.status) : (t.answers[l.error ?? ""] ?? t.noAnswer), page: [l.page, ...(l.also ?? [])].join(", ") + (l.more ? ", …" : "") }));
   const columns = [
     { key: "url", label: t.link },
     { key: "answer", label: t.answer },
     { key: "page", label: t.foundOn },
   ];
   const out: unknown[] = [blocks.header(t.title)];
-  if (scan) out.push(blocks.context(scan.phase === "collect" ? t.reading(scan.entries) : t.trying));
+  // UX-1574: a failed read names the section as the admin shows it, not by its internal name.
+  const failing = scan?.failing && (await ctx.schema!.listCollections().catch(() => [])).find((c) => c.slug === scan.failing)?.label;
+  if (scan) out.push(blocks.context(scan.failing ? t.readFailing(failing || scan.failing) : scan.phase === "collect" ? t.reading(scan.entries) : t.trying));
   if (last) {
     out.push(blocks.stats([
       { label: t.working, value: String(last.ok) },

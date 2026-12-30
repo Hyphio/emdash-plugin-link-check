@@ -1,6 +1,6 @@
 # Broken link checker for EmDash
 
-Finds broken links and missing images in your published EmDash content and lists them in the admin, so you can fix them before readers and search engines hit them.
+Finds broken links in your published EmDash content, including images linked by address, and lists them in the admin, so you can fix them before readers and search engines hit them.
 
 Made by [Hyphio](https://hyphio.com), EmDash publishing on Cloudflare. Hyphio runs the same checking engine every week on its customers' sites: [how it works](https://hyphio.com/docs/link-check/).
 
@@ -18,7 +18,7 @@ Made by [Hyphio](https://hyphio.com), EmDash publishing on Cloudflare. Hyphio ru
 |---|---|
 | Working | The address opens (any answer from 200 to 399, redirects followed) |
 | Broken | The page answers 404 or 410, or the address could not be reached now and in the check before |
-| Not sure | The other site refused (401, 403, 429, or a code of its own such as 999), failed (5xx) or was too slow. Never called broken, because many sites block robots that a browser opens fine |
+| Not sure | The other site refused (401, 403, 429, or a code of its own such as 999), failed (5xx) or was too slow, or it is a private or local address, which is never asked. Never called broken, because many sites block robots that a browser opens fine |
 
 ## Install
 
@@ -29,7 +29,7 @@ Open the **Registry** section of your EmDash admin and search for `link-check`. 
 | Capability | Why |
 |---|---|
 | `content:read`, `schema:read` | To read published entries and list your collections |
-| `network:request:unrestricted` | To ask each address your content links to. The hosts are whatever you link to, so no fixed list can exist. IP addresses, local host names, known wildcard-DNS names, odd ports and credentials in a URL are refused before any request. Other names are not resolved first |
+| `network:request:unrestricted` | To ask each address your content links to. The hosts are whatever you link to, so no fixed list can exist. IP addresses, local host names, known wildcard-DNS names, odd ports and credentials in a URL are refused before any request. EmDash also resolves each name and refuses one that points to a private address |
 
 The plugin writes nothing to your content. Its results live in its own storage.
 

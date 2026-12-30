@@ -5,7 +5,7 @@
 - **Fix in minutes:** every problem link comes with the page that holds it.
 - **Set and forget:** it checks every week on its own. **Check now** when you just made big changes.
 - **No false alarms:** a site that blocks robots or answers slowly is *Not sure*, never *Broken*.
-- **Images too:** a missing photo is caught like any dead link.
+- **Linked images too:** a picture loaded from a web address that no longer works is caught like any dead link. Photos picked in an image field are not checked.
 - **Gentle:** small batches, never a burst at your site or anyone else's.
 - **Yours:** results stay on your site. No account, no API key, no fee.
 

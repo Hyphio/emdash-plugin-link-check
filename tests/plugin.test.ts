@@ -11,7 +11,7 @@ type Row = Record<string, unknown>;
 function fakeCtx(entries: Record<string, { id: string; slug: string; data: Record<string, unknown> }[]>, answers: Record<string, number>) {
   const kv = new Map<string, unknown>();
   const rows = new Map<string, Row>();
-  const match = (r: Row, where: Row) => Object.entries(where).every(([k, v]) => (v && typeof v === "object" ? (r[k] as number) < (v as { lt: number }).lt : r[k] === v));
+  const match = (r: Row, where: Row) => Object.entries(where).every(([k, v]) => (v && typeof v === "object" ? ("in" in v ? (v as { in: unknown[] }).in.includes(r[k]) : (r[k] as number) < (v as { lt: number }).lt) : r[k] === v));
   const calls: string[] = [];
   const ctx = {
     site: { name: "t", url: "https://site.test", locale: "en" },
@@ -41,7 +41,7 @@ function fakeCtx(entries: Record<string, { id: string; slug: string; data: Recor
   };
   return { ctx, kv, rows, calls };
 }
-const tick = (ctx: unknown) => (plugin.hooks!.cron as unknown as (e: unknown, c: unknown) => Promise<void>)({ name: "link-check-tick", scheduledAt: "" }, ctx);
+const tick = (ctx: unknown) => (plugin.hooks!.cron as unknown as { handler: (e: unknown, c: unknown) => Promise<void> }).handler({ name: "link-check-tick", scheduledAt: "" }, ctx);
 const admin = (ctx: unknown, input?: unknown, locale?: string) => (plugin.routes!.admin!.handler as unknown as (r: unknown, c: unknown) => Promise<{ blocks: unknown[]; toast?: { message: string } }>)({ input, ui: locale ? { locale } : undefined }, ctx);
 
 test("linksInData reads Portable Text marks, HTML and Markdown strings", () => {
@@ -206,4 +206,95 @@ test("a stalled scan is started again at once", async () => {
 test("linksInData reads protocol-relative and upper-case addresses", () => {
   const found = linksInData({ a: { href: "//other.example.org/x" }, b: { href: "HTTPS://other.example.org/y" } }, "https://me.example.com/");
   assert.deepEqual(found.map((l) => l.url).sort(), ["https://other.example.org/x", "https://other.example.org/y"]);
+});
+
+test("UX-1276: a rescan keeps a broken link listed until it is checked again", async () => {
+  const { ctx, rows, kv } = fakeCtx({ posts: [{ id: "1", slug: "one", data: { note: "[x](https://gone.example.com/b)" } }] }, { "https://gone.example.com/b": 404 });
+  for (let i = 0; i < 6 && !kv.get("last"); i++) await tick(ctx);
+  await new Promise((r) => setTimeout(r, 2)); // a scan's id is its start in ms: two in one ms would be one scan
+  kv.set("requested", Date.now());
+  await tick(ctx); // collect only
+  assert.equal([...rows.values()][0]!.state, "was-broken");
+  const page = JSON.stringify((await admin(ctx, { type: "page_load", page: "/links" })).blocks);
+  assert.match(page, /gone\.example\.com\/b/);
+  assert.match(page, /page not found \(404\)/);
+  for (let i = 0; i < 6 && kv.get("scan"); i++) await tick(ctx);
+  assert.equal([...rows.values()][0]!.state, "broken");
+});
+
+test("UX-1283: Found on lists up to three pages of one link", async () => {
+  const e = (i: number) => ({ id: String(i), slug: `p${i}`, data: { body: [{ markDefs: [{ _type: "link", href: "https://gone.example.com/b" }] }] } });
+  const { ctx, kv, rows } = fakeCtx({ posts: [e(1), e(2)], pages: [e(3), e(4)] }, { "https://gone.example.com/b": 404 });
+  await kv.set("requested", Date.now());
+  for (let i = 0; i < 8 && !kv.has("last"); i++) await tick(ctx);
+  const row = [...rows.values()][0]!;
+  assert.deepEqual([row.page, row.also, row.more], ["https://site.test/posts/1/", ["https://site.test/posts/2/", "https://site.test/pages/3/"], true]);
+  assert.match(JSON.stringify((await admin(ctx)).blocks), /pages\/3\/, …/);
+});
+
+test("UX-1284: a read that keeps failing is named, and the request is kept", async () => {
+  const { ctx, kv } = fakeCtx({ posts: [] }, {});
+  ctx.content.list = async () => { throw new Error("boom"); };
+  kv.set("next", Date.now() + 86_400_000);
+  kv.set("requested", Date.now());
+  await assert.rejects(tick(ctx));
+  assert.match(JSON.stringify((await admin(ctx)).blocks), /cannot read/);
+  await assert.rejects(tick(ctx));
+  ctx.content.list = async () => ({ items: [], hasMore: false });
+  await tick(ctx);
+  assert.doesNotMatch(JSON.stringify((await admin(ctx)).blocks), /cannot read/);
+});
+
+test("PERF-1072: long entries are read over several runs, and every link is still found", async () => {
+	const long = (n: number) => `<p>${"x".repeat(400_000)}</p><a href="https://other.example.com/${n}">a</a>`;
+	const posts = Array.from({ length: 6 }, (_, n) => ({ id: `p${n}`, slug: `p${n}`, data: { body: long(n) } }));
+	const answers = Object.fromEntries(posts.map((_, n) => [`https://other.example.com/${n}`, 200]));
+	const { ctx, kv, rows } = fakeCtx({ posts }, answers);
+	await kv.set("requested", Date.now());
+	let reads = 0;
+	const list = ctx.content.list;
+	ctx.content.list = async (slug: string) => (reads++, list(slug));
+	let runs = 0;
+	do (await tick(ctx), runs++);
+	while ((kv.has("scan") || kv.has("requested")) && runs < 20);
+	assert.equal(rows.size, 6);
+	assert.ok(reads >= 3, `6 entries of 400,000 characters are read over 3 runs (${reads})`);
+});
+
+test("UX-1574: a section that cannot be read is named as the admin shows it", async () => {
+  const { ctx } = fakeCtx({ "du-an": [] }, {});
+  ctx.schema.listCollections = async () => [{ slug: "du-an", hidden: false, label: "Dự án" }];
+  ctx.content.list = async () => { throw new Error("boom"); };
+  await ctx.kv.set("requested", Date.now());
+  await assert.rejects(tick(ctx));
+  assert.match(JSON.stringify((await admin(ctx, undefined, "vi")).blocks), /mục \\"Dự án\\"/);
+});
+
+test("PERF-1143: a run keeps at most 5 links in flight", async () => {
+  const marks = Array.from({ length: 13 }, (_, i) => ({ _type: "link", href: `https://h${i}.example.com/a` }));
+  const { ctx, kv, rows } = fakeCtx({ posts: [{ id: "1", slug: "one", data: { body: [{ markDefs: marks }] } }] }, {});
+  let open = 0;
+  let most = 0;
+  ctx.http.fetch = async () => {
+    most = Math.max(most, ++open);
+    await new Promise((r) => setTimeout(r, 5));
+    open--;
+    return new Response(null, { status: 200 });
+  };
+  await kv.set("requested", Date.now());
+  for (let i = 0; i < 6 && (kv.has("scan") || i === 0 || kv.has("requested")); i++) await tick(ctx);
+  assert.equal(rows.size, 13);
+  assert.ok(most <= 5, `${most} at once`);
+});
+
+test("UX-1637: a link to a private or local address is listed as unsure and never asked", async () => {
+  const hrefs = ["http://localhost:8888/about", "https://staging.mysite.local/a"];
+  const { ctx, kv, rows } = fakeCtx({ posts: [{ id: "1", slug: "one", data: { body: [{ markDefs: hrefs.map((href) => ({ _type: "link", href })) }] } }] }, {});
+  const asked: string[] = [];
+  const fetch = ctx.http.fetch;
+  ctx.http.fetch = async (url: string) => (asked.push(url), fetch(url));
+  await kv.set("requested", Date.now());
+  for (let i = 0; i < 6 && (kv.has("scan") || i === 0 || kv.has("requested")); i++) await tick(ctx);
+  assert.deepEqual([...rows.values()].map((r) => [r.url, r.state]).sort(), hrefs.map((h) => [h, "unsure"]).sort());
+  assert.deepEqual(asked, []);
 });
